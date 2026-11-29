@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>控股方明细导出（按区间）</h2>
+  <p class="muted">
+    选择一份<b>曾生效</b>的控股历史版，生成并下载 CSV：每家企业从首次在该版关系中
+    出现的日期起连续覆盖；每行列出企业码、直接控股方、最终控股方和生效起止日。
+    无直接控股方时留空，无上级时最终控股方为企业自身。<br>
+    区间<b>含首不含尾</b>；直接或最终控股方任一变化即切段，相邻两值都相同的区间合并；
+    末段生效止留空。生成时用一条读事务把所选版号与数据一次读出、再用短的
+    写事务发布，生成期间照常换报不受影响，数据和版号以所选版为准；
+    同一来源版重复生成只发布一份。
+  </p>
+  {% if versions %}
+  <form method="post" action="{{ url_for('generate_export') }}">
+    <label for="source_version"><b>控股历史版</b></label>
+    <select name="source_version" id="source_version" required>
+      <option value="">请选择曾生效的版本…</option>
+      {% for v in versions %}
+      <option value="{{ v.version }}">v{{ v.version }}（{{ v.uploaded_at }} 上传，{{ v.filename }}，{{ v.rows }} 行）</option>
+      {% endfor %}
+    </select>
+    <button class="btn" type="submit">生成并下载 CSV</button>
+  </form>
+  {% else %}
+  <p class="muted">还没有曾生效的控股历史版，请先在首页换报控股历史。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>已发布导出</h2>
+  {% if versions %}
+  <table>
+    <tr><th>来源版</th><th>上传时间</th><th>来源文件</th><th>导出文件</th><th>生成时间</th><th></th></tr>
+    {% for v in versions %}
+    <tr>
+      <td>v{{ v.version }}</td>
+      <td>{{ v.uploaded_at }}</td>
+      <td>{{ v.filename }}</td>
+      {% if v.export_name %}
+      <td>{{ v.export_name }}</td>
+      <td>{{ v.export_at }}</td>
+      <td><a href="{{ url_for('download_export', source_version=v.version) }}">下载 CSV →</a></td>
+      {% else %}
+      <td colspan="3" class="muted">未生成</td>
+      {% endif %}
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="muted">暂无曾生效的控股历史版。</p>
+  {% endif %}
+  <p class="muted">
+    生成失败（控股环、同一企业直接控股区间重叠等）时，本次结果不发布并说明原因；
+    已发布的历史导出仍可在此下载。
+  </p>
+</div>
+
+<div class="card">
+  <h2>样例演示（网页上完成）</h2>
+  <ol>
+    <li>回首页点击「载入示例控股导出数据」（或换报
+      <a href="{{ url_for('download_sample', filename='control_holdings_demo.csv') }}">control_holdings_demo.csv</a>），
+      产生一份曾生效的控股历史版；</li>
+    <li>在上一节选择该版 →「生成并下载 CSV」：得到企业码、直接控股方、最终控股方、生效起止日，
+      含多段区间、末段生效止留空；</li>
+    <li>同一版再次点击生成：提示「同一来源版只发布一份」，不会产生第二份；</li>
+    <li>回首页换报 v2（更正后的历史）后再来：历史版下拉仍可选 v1，按 v1 数据生成，
+      不受当前生效版影响；</li>
+    <li>若该版存在控股环或同一企业直接控股区间重叠（如
+      <a href="{{ url_for('download_sample', filename='control_bad.csv') }}">control_bad.csv</a>
+      被退回），生成会失败并说明原因，已发布数据仍可下载。</li>
+  </ol>
+</div>
+<p><a href="{{ url_for('index') }}">← 返回首页</a></p>
+{% endblock %}

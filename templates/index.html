@@ -19,6 +19,15 @@
 </div>
 
 <div class="card">
+  <h2>控股方明细导出</h2>
+  <p>
+    按曾生效的控股历史版生成「企业码、直接控股方、最终控股方、生效起止日」CSV，
+    区间含首不含尾、末段生效止留空。
+    <a class="btn" href="{{ url_for('exports') }}">进入导出页 →</a>
+  </p>
+</div>
+
+<div class="card">
   <h2>整表换报（CSV，UTF-8）</h2>
   <form class="inline" method="post" action="{{ url_for('upload', table='ledger') }}" enctype="multipart/form-data">
     <b>开标台账</b>（标包号、开标日、投标企业码）
@@ -53,13 +62,17 @@
   <form class="inline" method="post" action="{{ url_for('load_sample', name='control_v1') }}">
     <button class="btn" type="submit">载入示例控股 v1</button>
   </form>
+  <form class="inline" method="post" action="{{ url_for('load_sample', name='control_demo') }}">
+    <button class="btn" type="submit">载入示例控股导出数据</button>
+  </form>
   <p class="muted">
     样例文件下载：
     <a href="{{ url_for('download_sample', filename='ledger_v1.csv') }}">ledger_v1.csv</a>、
     <a href="{{ url_for('download_sample', filename='ledger_v2.csv') }}">ledger_v2.csv</a>、
     <a href="{{ url_for('download_sample', filename='control_v1.csv') }}">control_v1.csv</a>、
     <a href="{{ url_for('download_sample', filename='control_v2.csv') }}">control_v2.csv</a>、
-    <a href="{{ url_for('download_sample', filename='control_bad.csv') }}">control_bad.csv</a>
+    <a href="{{ url_for('download_sample', filename='control_bad.csv') }}">control_bad.csv</a>、
+    <a href="{{ url_for('download_sample', filename='control_holdings_demo.csv') }}">control_holdings_demo.csv</a>
   </p>
 </div>
 

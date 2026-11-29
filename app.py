@@ -7,6 +7,10 @@
   校验失败注明日期和企业，旧表继续生效。
 - 核查页在同一读事务内取两张表的当前版本，保证开标信息、控股链与版号
   来自核查期间同时生效的两张表；控股换报后重查旧标包即使用更正后的历史。
+- 导出页可选定一份曾生效的控股历史版，按区间生成「企业直接/最终控股方」
+  全量 CSV；先用一条读事务按该版号取版号与数据（生成期间换报不影响结果），
+  再用短的写事务发布；错误（控股环、同一企业直接控股区间重叠等）则本次
+  不发布，已发布的导出保留可下载。
 """
 import csv
 import io
@@ -16,8 +20,8 @@ import sys
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
-from flask import (Flask, abort, flash, g, redirect, render_template, request,
-                   send_from_directory, url_for)
+from flask import (Flask, Response, abort, flash, g, redirect, render_template,
+                   request, send_from_directory, url_for)
 
 sys.setrecursionlimit(10000)
 
@@ -57,6 +61,18 @@ CREATE TABLE IF NOT EXISTS control_rows(
   start_date TEXT NOT NULL,          -- 含首
   end_date TEXT                      -- 不含尾；NULL = 至今
 );
+CREATE INDEX IF NOT EXISTS idx_ledger_version ON ledger_rows(version);
+CREATE INDEX IF NOT EXISTS idx_control_version ON control_rows(version);
+-- 控股方导出：每份"曾生效的控股历史版"至多发布一份；_published=1 才对外提供
+CREATE TABLE IF NOT EXISTS holdings_exports(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_version INTEGER NOT NULL UNIQUE,
+  filename TEXT NOT NULL,
+  generated_at TEXT NOT NULL,
+  rows INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  _published INTEGER NOT NULL DEFAULT 0
+);
 """
 
 TABLES = {
@@ -82,10 +98,12 @@ TABLES = {
 SAMPLES = {
     "ledger_v1": ("ledger", "ledger_v1.csv"),
     "control_v1": ("control", "control_v1.csv"),
+    "control_demo": ("control", "control_holdings_demo.csv"),
 }
 SAMPLE_FILES = {
     "ledger_v1.csv", "ledger_v2.csv",
     "control_v1.csv", "control_v2.csv", "control_bad.csv",
+    "control_holdings_demo.csv",
 }
 
 
@@ -115,6 +133,12 @@ def init_db():
     conn = sqlite3.connect(path, isolation_level=None)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    # 旧库升级：早期版本的 holdings_exports 若没有 _published 列（可能含
+    # 未完成生成的半成品），补列且不发布，避免把半成品当成已发布数据。
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(holdings_exports)")}
+    if "_published" not in cols:
+        conn.execute("ALTER TABLE holdings_exports ADD COLUMN _published"
+                     " INTEGER NOT NULL DEFAULT 0")
     conn.close()
 
 
@@ -215,7 +239,8 @@ def validate_control(recs):
             if e <= s:
                 errors.append(f"第{r['_lineno']}行：企业 {sub} 生效止（{e}）须晚于生效起（{s}）")
                 continue
-        rows.append({"sub": sub, "ctl": ctl, "start": s, "end": e})
+        rows.append({"sub": sub, "ctl": ctl, "start": s, "end": e,
+                     "_lineno": r["_lineno"]})
     if errors:
         return None, errors
 
@@ -240,17 +265,174 @@ def validate_control(recs):
     checkpoints.append((bounds[-1] + timedelta(days=1)) if bounds else date.today())
     seen_cycles = set()
     for d in checkpoints:
-        edges = defaultdict(list)
-        for x in rows:
-            if x["start"] <= d and (x["end"] is None or d < x["end"]):
-                edges[x["sub"]].append(x["ctl"])
-        cyc = find_cycle(edges)
+        intervals = [(x["sub"], x["ctl"]) for x in rows
+                     if x["start"] <= d and (x["end"] is None or d < x["end"])]
+        cyc = find_effective_cycle(intervals)
         if cyc:
             key = tuple(sorted(set(cyc)))
             if key not in seen_cycles:
                 seen_cycles.add(key)
                 errors.append(f"{d.isoformat()}：控股环 {' → '.join(cyc)}（任一日期形成控股环均须退回）")
     return (rows if not errors else None), errors
+
+
+def find_effective_cycle(intervals):
+    """在某一日期的生效关系集合上查环。
+
+    intervals 为 (子企业, 直接控股方) 列表。除校验会用外，控股方导出也复用它：
+    导出时不允许"跳过"控股环，必须让本次生成失败。
+    """
+    edges = defaultdict(list)
+    for sub, ctl in intervals:
+        edges[sub].append(ctl)
+    return find_cycle(edges)
+
+
+# -------------------------------------------------------- 控股方导出（区间）
+
+EXPORT_HEADER = ["企业码", "直接控股方", "最终控股方", "生效起", "生效止"]
+EXPORT_COLUMNS = ["subsidiary", "direct_controller", "ultimate_controller",
+                  "start_date", "end_date"]
+
+
+class GenerationError(Exception):
+    """控股方导出生成失败：本次不发布，已发布数据保留。"""
+
+
+
+def build_holdings(records):
+    """由一份控股历史版的区间记录生成「企业 × 连续区间」的控股方明细。
+
+    records: [{subsidiary, controller, start_date, end_date, _lineno, ...}]
+    （control_rows 行或尚未落库的导入记录；日期为 ISO 字符串。）
+
+    返回 [{subsidiary, direct_controller, ultimate_controller,
+           start_date, end_date}, ...]，按企业码、生效起排序；
+    end_date 为空字符串表示末段（至今）。
+
+    规则：
+    - 覆盖对象为在该版关系中出现的每家企业（子公司或控股方），
+      从各自首次出现的日期起连续覆盖至无变化为止；
+    - 区间含首不含尾；直接或最终控股方任一变化即切段，
+      相邻区间两值都相同则合并；末段生效止留空；
+    - 无直接控股方时留空；无上级时最终控股方为企业自身；
+    - 同一企业同日多个直接控股方、任一区间形成控股环、
+      最终控股方不能唯一确定（链上某企业当日有多个直接控股方）
+      均抛 GenerationError（附日期与企业），整次结果不发布。
+    """
+    by_sub = defaultdict(list)
+    first_seen = {}
+    for r in records:
+        sub = r["subsidiary"]
+        start = parse_date(r["start_date"])
+        end = parse_date(r["end_date"]) if r["end_date"] else None
+        if end is not None and end <= start:
+            raise GenerationError(
+                f"第{r.get('_lineno', '?')}行：企业 {sub} 生效止须晚于生效起")
+        by_sub[sub].append((start, end, r["controller"]))
+        first_seen[sub] = min(first_seen.get(sub, start), start)
+        # 控股方也算"在该版关系中出现"，自其首次被引用的日期起覆盖
+        first_seen[r["controller"]] = min(
+            first_seen.get(r["controller"], start), start)
+
+    if not first_seen:
+        return []
+
+    # 事件日：全部区间端点；区间 [起点, 下一终点) 内关系恒定。缺省上界为
+    # 末段"至今"，此时取当前日期判定（与核查页一致：末段表示今天仍在生效）。
+    events = sorted({d for ivs in by_sub.values() for s, e, _ in ivs
+                     for d in (s, e) if d is not None})
+    in_service = list(zip(events, events[1:] + [None]))
+    today = date.today()
+
+    def effective_edges(day):
+        return [(sub, ctl) for sub, ivs in by_sub.items()
+                for s, e, ctl in ivs if s <= day and (e is None or day < e)]
+
+    def direct_at(sub, day):
+        hits = [ctl for s, e, ctl in by_sub.get(sub, ())
+                if s <= day and (e is None or day < e)]
+        if len(hits) > 1:
+            raise GenerationError(
+                f"{day.isoformat()}：企业 {sub} 在该日同时存在多个直接控股方 "
+                f"{'、'.join(sorted(set(hits)))}（同一企业直接控股区间重叠）")
+        return hits[0] if hits else None
+
+    # 先集中扫描错误：同一企业同日多控股方、任一日期上的控股环。
+    # 末段按当前日期扫描（末段的事件起点与今天都看），确保"至今"的取值
+    # 实际存在；同时避免把末段终点强解为无穷大导致的取值歧义。
+    check_points = set(events)
+    check_points.add(today)
+    errors, seen_err = [], set()
+    for day in sorted(check_points):
+        for sub in sorted(by_sub):
+            hits = sorted({ctl for s, e, ctl in by_sub[sub]
+                           if s <= day and (e is None or day < e)})
+            if len(hits) > 1:
+                key = ("overlap", sub, tuple(hits))
+                if key not in seen_err:
+                    seen_err.add(key)
+                    errors.append(
+                        f"{day.isoformat()}：企业 {sub} 在该日同时存在多个直接控股方 "
+                        f"{'、'.join(hits)}（同一企业直接控股区间重叠）")
+        cyc = find_effective_cycle(effective_edges(day))
+        if cyc:
+            key = ("cycle", tuple(sorted(set(cyc))))
+            if key not in seen_err:
+                seen_err.add(key)
+                errors.append(
+                    f"{day.isoformat()}：控股环 {' → '.join(cyc)}")
+    if errors:
+        raise GenerationError("\n".join(errors))
+
+    def ultimate_at(sub, day):
+        cur, seen = sub, {sub}
+        while True:
+            ups = direct_at(cur, day)
+            if ups is None:
+                return cur
+            if ups in seen:
+                raise GenerationError(
+                    f"{day.isoformat()}：控股环 {' → '.join(list(seen) + [ups])}")
+            seen.add(ups)
+            cur = ups
+
+    # 每家企业从首次出现日起，按事件切段；相邻两值相同则合并。
+    # 末段没有终点：按当前日期取值（末段表示"今天仍在生效"）。
+    out = []
+    for sub in sorted(first_seen):
+        merged = []  # [(start, end_or_None, direct_or_None, ultimate)]
+        for start, end in in_service:
+            if start < first_seen[sub]:
+                continue
+            # 区间 [start, end) 内关系恒定，取区间起点求值即可；
+            # 末段取今天，避免"末段起点在将来"时把未生效关系提前输出
+            probe = start if end is not None else max(start, today)
+            direct = direct_at(sub, probe)
+            ult = ultimate_at(sub, probe)
+            if merged and merged[-1][2] == direct and merged[-1][3] == ult:
+                merged[-1] = (merged[-1][0], end, direct, ult)
+            else:
+                merged.append((start, end, direct, ult))
+        for start, end, direct, ult in merged:
+            out.append({
+                "subsidiary": sub,
+                "direct_controller": direct or "",
+                "ultimate_controller": ult,
+                "start_date": start.isoformat(),
+                "end_date": end.isoformat() if end else "",
+            })
+    return out
+
+
+def holdings_csv(rows):
+    """把生成结果渲染为 CSV 文本（带 UTF-8 BOM，便于 Excel 打开）。"""
+    buf = io.StringIO(newline="")
+    w = csv.writer(buf)
+    w.writerow(EXPORT_HEADER)
+    for r in rows:
+        w.writerow([r[c] for c in EXPORT_COLUMNS])
+    return "﻿" + buf.getvalue()
 
 
 # ---------------------------------------------------------------- 换报
@@ -266,6 +448,18 @@ def replace_table(table, text, filename):
         rows, errors = validate_ledger(recs)
     else:
         rows, errors = validate_control(recs)
+        if not errors:
+            # 换报前即以真实区间数据试生成一次控股方明细：同一企业直接
+            # 控股区间重叠、控股环（含"仅某段日期成立"的环）与最终控股方
+            # 不能唯一确定都整单退回，旧表继续生效。
+            try:
+                build_holdings([
+                    {"subsidiary": r["sub"], "controller": r["ctl"],
+                     "start_date": r["start"].isoformat(),
+                     "end_date": r["end"].isoformat() if r["end"] else "",
+                     "_lineno": r["_lineno"]} for r in rows])
+            except GenerationError as e:
+                errors = str(e).splitlines()
 
     db = get_db()
     now = datetime.now().isoformat(timespec="seconds")
@@ -286,9 +480,11 @@ def replace_table(table, text, filename):
                            [(version, p, d, b) for p, d, b in rows])
         else:
             db.executemany(
-                "INSERT INTO control_rows VALUES(?,?,?,?,?)",
+                "INSERT INTO control_rows(version,subsidiary,controller,start_date,end_date)"
+                " VALUES(?,?,?,?,?)",
                 [(version, r["sub"], r["ctl"], r["start"].isoformat(),
                   r["end"].isoformat() if r["end"] else None) for r in rows])
+            # 旧版数据不删除：已发布导出与历史版回看都以版号+行数据为准。
         db.execute(
             "INSERT INTO current_version(table_name,version) VALUES(?,?)"
             " ON CONFLICT(table_name) DO UPDATE SET version=excluded.version",
@@ -362,6 +558,122 @@ def index():
     history = db.execute("SELECT * FROM versions ORDER BY id DESC LIMIT 30").fetchall()
     return render_template("index.html", tables=TABLES, current=current,
                            packages=packages, history=history)
+
+
+def control_versions_for_export(db):
+    """曾生效的控股历史版（已生效、未被退回）及其已发布导出，供导出页展示。
+
+    每个来源版至多一行已发布导出（发布以唯一约束兜底，重复生成只发布一份）。
+    """
+    return db.execute(
+        "SELECT v.version, v.uploaded_at, v.filename, v.rows,"
+        "       e.filename AS export_name, e.generated_at AS export_at"
+        " FROM versions v"
+        " LEFT JOIN holdings_exports e"
+        "   ON e.source_version=v.version AND e._published=1"
+        " WHERE v.table_name='control' AND v.status='applied' AND v.version IS NOT NULL"
+        " ORDER BY v.version DESC").fetchall()
+
+
+def _export_filename(version):
+    return f"holdings_v{version}.csv"
+
+
+@app.route("/exports")
+def exports():
+    db = get_db()
+    vers = control_versions_for_export(db)
+    return render_template("exports.html", versions=vers)
+
+
+@app.route("/exports/generate", methods=["POST"])
+def generate_export():
+    raw = (request.form.get("source_version") or "").strip()
+    try:
+        source_version = int(raw)
+    except ValueError:
+        flash("请选择一份曾生效的控股历史版", "error")
+        return redirect(url_for("exports"))
+
+    db = get_db()
+    # 第一步：用一条只读事务（WAL 快照）把所选版号和该版区间数据一次读出。
+    # 不阻塞换报；生成期间换报也不影响本次结果——数据和版号都以所选版为准。
+    db.execute("BEGIN")
+    try:
+        meta = db.execute(
+            "SELECT * FROM versions WHERE table_name='control' AND version=?"
+            " AND status='applied'", (source_version,)).fetchone()
+        existing = db.execute(
+            "SELECT * FROM holdings_exports WHERE source_version=? AND _published=1",
+            (source_version,)).fetchone()
+        rows = db.execute(
+            "SELECT subsidiary, controller, start_date, end_date"
+            " FROM control_rows WHERE version=? ORDER BY subsidiary, start_date",
+            (source_version,)).fetchall()
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+    if meta is None:
+        flash(f"控股历史 v{source_version} 不是曾生效的版本，无法生成", "error")
+        return redirect(url_for("exports"))
+    if existing:
+        flash(f"控股历史 v{source_version} 已发布过导出（{existing['filename']}），"
+              "同一来源版只发布一份，未重复生成。", "ok")
+        return redirect(url_for("exports"))
+
+    try:
+        built = build_holdings([dict(r) for r in rows])
+    except GenerationError as e:
+        flash(f"控股历史 v{source_version} 生成失败，本次结果不发布：", "error")
+        for line in str(e).splitlines():
+            flash(line, "error")
+        flash("已发布的数据保持不变，仍可下载。", "error")
+        return redirect(url_for("exports"))
+
+    filename = _export_filename(source_version)
+    content = holdings_csv(built)
+    # 第二步：短写事务发布结果。UNIQUE(source_version) 兜底并发重复生成。
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        existing = db.execute(
+            "SELECT * FROM holdings_exports WHERE source_version=?",
+            (source_version,)).fetchone()
+        if existing:
+            db.execute("ROLLBACK")
+            flash(f"控股历史 v{source_version} 已发布过导出（{existing['filename']}），"
+                  "同一来源版只发布一份，未重复生成。", "ok")
+            return redirect(url_for("exports"))
+        db.execute(
+            "INSERT INTO holdings_exports(source_version,filename,generated_at,rows,"
+            " content,_published) VALUES(?,?,?,?,?,1)",
+            (source_version, filename,
+             datetime.now().isoformat(timespec="seconds"), len(built), content))
+        db.execute("COMMIT")
+    except sqlite3.IntegrityError:
+        db.execute("ROLLBACK")
+        flash(f"控股历史 v{source_version} 已有发布中的导出，同一来源版只发布一份", "ok")
+        return redirect(url_for("exports"))
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    flash(f"控股历史 v{source_version} 的控股方明细已生成：{filename}（{len(built)} 行），"
+          "已发布", "ok")
+    return redirect(url_for("download_export", source_version=source_version))
+
+
+@app.route("/exports/<int:source_version>/download")
+def download_export(source_version):
+    db = get_db()
+    row = db.execute(
+        "SELECT * FROM holdings_exports WHERE source_version=? AND _published=1",
+        (source_version,)).fetchone()
+    if row is None:
+        abort(404)
+    return Response(row["content"], mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition":
+                             f'attachment; filename="{row["filename"]}"'})
 
 
 @app.route("/upload/<table>", methods=["POST"])
